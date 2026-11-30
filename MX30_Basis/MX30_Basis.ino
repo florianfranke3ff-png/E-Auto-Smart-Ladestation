@@ -1,5 +1,5 @@
 /*
- * MX-30 Smart Charging 2.11.1 | Basisstation, ESP32-WROOM-32D
+ * MX-30 Smart Charging 2.12.0 | Basisstation, ESP32-WROOM-32D
  * WLAN + UDP-Empfang + lokales Webinterface + Shelly Pro 1PM (Gen2-RPC).
  * WICHTIG: Shelly Control ist standardmaessig AUS und wird NUR im Webinterface aktiviert.
  * Keine automatische Leerlaufabschaltung, solange das Auto zu Hause ist.
@@ -16,6 +16,12 @@
  *        Retry-Warteschlange, separate persistente Neustart-Historie.
  *        KEIN allgemeines Shelly-Polling.
  * v2.11: Sensorempfindlichkeit 0-100 via Webinterface und UDP-ACK an den Node.
+ * v2.12: Web-UI-Stabilitaet. mDNS bleibt nach dem OTA-Fenster aktiv
+ *        (ArduinoOTA.end() hatte MDNS.end() ausgefuehrt), Zeitzone korrekt
+ *        (configTime(0,0) hatte die TZ auf UTC ueberschrieben), Browser-Anfragen
+ *        mit Timeout, nacheinander und pausiert im Hintergrund, zusaetzliche
+ *        Diagnose (groesster Heap-Block, Heap-Minimum, letzter WLAN-Trenngrund).
+ *        Lade-/Schaltlogik unveraendert.
  * Ladungsschutz: Bei Shelly ohne Messung KEIN automatisches AUS bei Abwesenheit!
  * Arduino-ESP32 3.x, ArduinoJson 7.
  */
@@ -187,6 +193,43 @@ String bootLogMessage;
 uint32_t bootMs=0, bootCount=0, wifiReconnectCount=0, wifiDisconnectCount=0;
 bool recoveryArmed=false, wifiEverOnline=false, otaStarted=false, otaInProgress=false;
 String otaPassword;
+// v2.12: mDNS wird nur noch hier verwaltet (nicht mehr von ArduinoOTA).
+// Das Flag verhindert MDNS-Aufrufe, solange der Responder gestoppt ist.
+bool mdnsRunning = false;
+// Erster Trenngrund nach einer bestehenden Verbindung. Wird im WLAN-Ereignis-
+// Task gesetzt (dort keine NVS-/String-Arbeit); spaetere Fehlversuche beim
+// Wiederverbinden ueberschreiben ihn nicht.
+volatile uint16_t pendingDropReason = 0;
+uint16_t lastDropReason = 0;  // fuer Anzeige und Log, nur im loop() gesetzt
+
+void onWifiDisconnected(arduino_event_id_t event, arduino_event_info_t info) {
+  (void)event;
+  if (!pendingDropReason) pendingDropReason = info.wifi_sta_disconnected.reason;
+}
+
+String wifiReasonText() {
+  if (!lastDropReason) return String("-");
+  return String(lastDropReason) + " (" +
+         WiFi.disconnectReasonName((wifi_err_reason_t)lastDropReason) + ")";
+}
+
+void stopMdns() {
+  if (!mdnsRunning) return;
+  MDNS.end();
+  mdnsRunning = false;
+}
+
+void startMdns() {
+  stopMdns();
+  if (!MDNS.begin("mx30-basis")) {
+    logEvent("mDNS konnte nicht starten");
+    return;
+  }
+  mdnsRunning = true;
+  MDNS.addService("http", "tcp", 80);
+  // Arduino-IDE findet den OTA-Port nur waehrend des 5-Minuten-Fensters.
+  if (otaStarted) MDNS.enableArduino(3232, !otaPassword.isEmpty());
+}
 
 String resetReasonName() {
   switch (esp_reset_reason()) {
@@ -222,6 +265,10 @@ void startOta() {
       (uint32_t)(millis()-bootMs) >= OTA_WINDOW_MS) return;
   ArduinoOTA.setHostname("mx30-basis");
   ArduinoOTA.setPort(3232);
+  // v2.12: ArduinoOTA.end() ruft sonst MDNS.end() auf. Dadurch war
+  // mx30-basis.local nach dem 5-Minuten-Fenster nicht mehr erreichbar und
+  // der Node musste bei jedem Aufwachen den mDNS-Timeout abwarten.
+  ArduinoOTA.setMdnsEnabled(false);
   if (!otaPassword.isEmpty()) ArduinoOTA.setPassword(otaPassword.c_str());
   ArduinoOTA.onStart([]() { otaInProgress=true; Serial.println("OTA Upload gestartet"); });
   ArduinoOTA.onEnd([]() { Serial.println("OTA Upload abgeschlossen"); otaInProgress=false; });
@@ -231,6 +278,7 @@ void startOta() {
   });
   ArduinoOTA.begin();
   otaStarted=true;
+  if (mdnsRunning) MDNS.enableArduino(3232, !otaPassword.isEmpty());
   Serial.printf("OTA aktiv, nur bis Boot + 5 Min. (Port 3232)\n");
   Serial.printf("OTA-Passwort (nur seriell): %s\n", otaPassword.c_str());
 }
@@ -240,6 +288,8 @@ void serviceOta() {
   if (otaStarted) {
     if ((expired || WiFi.status()!=WL_CONNECTED || setupApOn) && !otaInProgress) {
       ArduinoOTA.end();
+      // Nur den OTA-Dienst abmelden; mx30-basis.local bleibt erreichbar.
+      if (mdnsRunning) MDNS.disableArduino();
       otaStarted=false;
       Serial.println(expired ? "OTA-Fenster geschlossen (5 Minuten)" : "OTA wegen WLAN/AP gestoppt");
       return;
@@ -720,11 +770,14 @@ void ensureWifi() {
     wifiDownSinceMs=0;
     if (!lastWifiOnline) {
       const bool wasReconnect=wifiEverOnline;
+      if (wasReconnect) lastDropReason=pendingDropReason;
+      pendingDropReason=0;  // Fehlversuche vor der ersten Verbindung nicht anzeigen
       if (wifiEverOnline) ++wifiReconnectCount;
       wifiEverOnline=true;
       lastWifiOnline=true;
       if (!recoveryArmed) { recoveryArmed=true; prefs.putBool("recover", true); }
-      logEvent(String("Basis im WLAN: ") + WiFi.localIP().toString());
+      logEvent(String("Basis im WLAN: ") + WiFi.localIP().toString() +
+               (wasReconnect ? String(" | Trenngrund: ") + wifiReasonText() : String()));
       Serial.printf("BASIS IP: %s | Gateway: %s | RSSI: %d dBm\n",
         WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str(), WiFi.RSSI());
       Serial.printf("Webinterface: http://%s/\n", WiFi.localIP().toString().c_str());
@@ -734,9 +787,7 @@ void ensureWifi() {
       }
       // Server nach Netzausfall erneut binden, falls die alte Socket-Bindung hing.
       web.stop(); web.begin();
-      MDNS.end();
-      if (!MDNS.begin("mx30-basis")) logEvent("mDNS konnte nicht starten");
-      else MDNS.addService("http", "tcp", 80);
+      startMdns();
       // Nach Wiederverbindung den aktuellen Sollzustand erneut abgleichen.
       // Nur bei nach DIESEM Boot bestaetigter Anwesenheitsinformation.
       // Eine bestehende Aktion bleibt bestehen; sie wird nur sofort faellig.
@@ -771,7 +822,7 @@ void ensureWifi() {
     if (otaStarted && !otaInProgress) {
       ArduinoOTA.end(); otaStarted=false;
     }
-    MDNS.end();
+    stopMdns();
   }
   if (!wifiDownSinceMs) wifiDownSinceMs=millis() ? millis() : 1;
   lastWifiOnline=false;
@@ -805,7 +856,7 @@ void ensureWifi() {
 // Statischer Web-Client; Status und Log kommen ohne Seitenreload ueber JSON.
 static const char DASHBOARD[] PROGMEM = R"HTML(
 <!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MX-30 Smart Charging</title><style>
+<title>MX-30 Smart Charging</title><link rel="icon" href="data:,"><style>
 :root{color-scheme:dark}*{box-sizing:border-box}body{font:15px/1.48 system-ui,-apple-system,sans-serif;background:#101720;color:#edf3f8;margin:0;padding:18px}
 main{max-width:820px;margin:auto}h1{font-size:23px;margin:8px 0 3px}p.sub{color:#94a9bb;margin-top:0}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .card{background:#1d2936;padding:16px;border-radius:16px;margin:12px 0}.grid .card{margin:0}.lbl{font-size:12px;color:#a1b4c5}.val{font-size:23px;font-weight:700;margin-top:4px}
@@ -815,7 +866,7 @@ small{color:#a5b5c4}ul{list-style:none;padding:0;margin:8px 0}li{padding:8px 0;b
 code{color:#cce1ee}.tag{font-size:13px;padding:4px 9px;border-radius:30px;background:#37434b}
 @media(max-width:520px){.val{font-size:20px}}
 </style></head><body><main>
-<h1>MX-30 Smart Charging</h1><p class="sub">Lokale Basisstation · ESP32-WROOM-32D · v2.11.1</p>
+<h1>MX-30 Smart Charging</h1><p class="sub">Lokale Basisstation · ESP32-WROOM-32D · v2.12.0 · <span id="live">Verbinde…</span></p>
 <div class="card"><div class="row"><div><div class="lbl">Shelly Control</div><div class="val" id="control">Lade…</div><small id="controlNote">Im Testmodus werden keine Befehle gesendet.</small></div><button id="controlButton" onclick="toggleControl()" disabled>…</button></div></div>
 <div class="grid">
 <div class="card"><div class="lbl">MX-30</div><div class="val" id="car">–</div><small id="carAge">Keine Daten</small></div>
@@ -860,10 +911,27 @@ code{color:#cce1ee}.tag{font-size:13px;padding:4px 9px;border-radius:30px;backgr
 </div><button type="submit" onclick="return confirm('WLAN-Daten speichern und die Basis neu starten?')">WLAN speichern & neu starten</button>
 </form><p><small>Setup-AP bei fehlendem WLAN: MX30-Basis-Setup, http://192.168.4.1/</small></p></div>
 <div class="card"><div class="row"><strong>Letzte 10 Aktivitäten</strong><small>Auch nach Neustart gespeichert</small></div><ul id="events"></ul></div>
-<p class="sub">Die Webseite aktualisiert sich alle 4 Sekunden, fragt dabei aber NICHT den Shelly ab. Ohne Login. OTA ist durch ein individuelles Passwort und ein 5-Minuten-Fenster begrenzt. Setup-WLAN ist offen: keine Portfreigabe!</p>
+<p class="sub">Die Webseite aktualisiert sich alle 4 Sekunden (pausiert, solange der Tab im Hintergrund ist), fragt dabei aber NICHT den Shelly ab. Ohne Login. OTA ist durch ein individuelles Passwort und ein 5-Minuten-Fenster begrenzt. Setup-WLAN ist offen: keine Portfreigabe!</p>
 </main><script>
 let current=false, canEnable=false, statusInFlight=false, tripsInFlight=false, bootsInFlight=false;
 let motionEditing=false;
+let pollTimer=0, ticking=false, lastSlowPoll=0;
+// v2.12: Jede Anfrage bekommt ein Zeitlimit (inkl. Lesen der Antwort). Vorher
+// blieb eine haengende Anfrage (Handy im Standby, WLAN-Wechsel, Basis-Neustart)
+// unbegrenzt offen und hat ueber statusInFlight alle Aktualisierungen gestoppt.
+async function req(url,opt={},ms=8000,as='json'){
+  const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),ms);
+  try{
+    const r=await fetch(url,Object.assign({cache:'no-store'},opt,{signal:ctl.signal}));
+    const body=(as==='json'&&r.ok)?await r.json():await r.text();
+    if(!r.ok)throw Error(body||('HTTP '+r.status));
+    return body;
+  }catch(e){
+    if(e.name==='AbortError')throw Error('keine Antwort nach '+Math.round(ms/1000)+' s');
+    throw e;
+  }finally{clearTimeout(timer);}
+}
+function setLive(ok,text){const l=document.getElementById('live');if(!l)return;l.textContent=text;l.className=ok?'ok':'warn';}
 function editMotion(v){
   motionEditing=true;
   if(String(v).trim()==='') return;
@@ -879,8 +947,7 @@ async function saveMotion(){
   if(!Number.isInteger(val)||val<0||val>100){message.textContent='Bitte ganze Zahl von 0 bis 100 eingeben.';return;}
   el('motionSave').disabled=true;
   try{
-    const r=await fetch('/api/motion',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'value='+encodeURIComponent(val)});
-    if(!r.ok)throw Error(await r.text());
+    await req('/api/motion',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'value='+encodeURIComponent(val)},12000,'text');
     motionEditing=false;
     message.textContent='Gespeichert. Node uebernimmt den Wert bei seiner naechsten Meldung.';
     await update();
@@ -890,8 +957,7 @@ async function saveMotion(){
 
 const el=(id)=>document.getElementById(id);
 async function update(){if(statusInFlight)return;statusInFlight=true;const start=performance.now();try{
- const response=await fetch('/api/status',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);
- const d=await response.json();current=d.controlEnabled;canEnable=d.canEnable;
+ const d=await req('/api/status');current=d.controlEnabled;canEnable=d.canEnable;
  el('control').textContent=d.controlEnabled?'AKTIV – Live':'AUS – Testmodus';
  el('control').className='val '+(d.controlEnabled?'warn':'ok');
  el('controlButton').disabled=!d.controlEnabled&&!d.canEnable;
@@ -911,23 +977,22 @@ async function update(){if(statusInFlight)return;statusInFlight=true;const start
  el('shelly').textContent=!d.shellyIp?'Nicht eingerichtet':d.shellyOnline?(d.shellyOutput?'EIN (zuletzt)':'AUS (zuletzt)'):'Status unbekannt';el('shellyOnline').textContent=!d.shellyIp?'Shelly-IP nicht konfiguriert':d.shellyOnline?'Letzte Abfrage erfolgreich vor '+d.shellyStatusAge+' s (kein Live-Status)':'Letzte Abfrage fehlgeschlagen / noch nicht geprueft';
  el('meter').textContent=d.shellyOnline?(d.shellyHasMeter?'PM-Modell':'Ohne PM'):'–';
  el('ota').textContent=d.otaActive ? (d.otaRemaining+' s') : 'Geschlossen';
- el('systemDiagnostics').textContent=`Uptime: ${d.uptimeSec} s | Freier Heap: ${d.freeHeap} Bytes | Neustarts: ${d.bootCount} | Letzter Reset: ${d.resetReason} | WLAN RSSI: ${d.baseRssi} dBm | Reconnects: ${d.reconnectCount} | WLAN-Abbrueche: ${d.disconnectCount} | OTA: ${d.otaActive?'aktiv':'aus'} | OTA-Passwort steht im seriellen Monitor.`;
+ el('systemDiagnostics').textContent=`Uptime: ${d.uptimeSec} s | Freier Heap: ${d.freeHeap} Bytes | Groesster freier Block: ${d.maxAllocHeap} Bytes | Heap-Minimum seit Start: ${d.minFreeHeap} Bytes | Neustarts: ${d.bootCount} | Letzter Reset: ${d.resetReason} | WLAN RSSI: ${d.baseRssi} dBm | Reconnects: ${d.reconnectCount} | WLAN-Abbrueche: ${d.disconnectCount} | Letzte WLAN-Trennung: ${d.wifiReason} | OTA: ${d.otaActive?'aktiv':'aus'} | OTA-Passwort steht im seriellen Monitor.`;
  el('currentSsid').textContent=d.ssid||'nicht konfiguriert';
  el('shellyCurrentIp').textContent=d.shellyIp||'nicht konfiguriert';
  if(!el('shellyIp').dataset.init){el('shellyIp').value=d.shellyIp||'';el('shellyIp').dataset.init='1';}
  if(!document.getElementById('ssid').dataset.init){ el('ssid').value=d.ssid||'';el('fixed').checked=!!d.fixedIp;el('ip').value=d.configIp;el('gw').value=d.gateway;el('mask').value=d.mask;el('dns').value=d.dns;document.getElementById('ssid').dataset.init='1';}
  el('diagnostics').textContent=`Basis-IP: ${d.baseIp} | WLAN: ${d.wifi?'online':'offline'} | Basis-Pruefung in: ${d.nextBaseCheck} (alle ${d.baseCheckInterval} s) | Naechste Node-Meldung ca.: ${d.nextExpected} | Abwesenheits-Timeout: ${d.absenceTimeoutSec} s | Bis "WEG": ${d.untilAbsent} | Signalstatus: ${d.nodeSignal} | Funkmodus: ${d.motion?'Bewegung':'Ruhe'} | ESP32-RSSI: ${d.rssi} dBm | Meldungen: ${d.rxCount} | Shelly-Anfragen seit Neustart: ${d.shellyRequestCount} | Shelly-HTTP zuletzt: ${d.shellyPollMs} ms | Shelly-Aktion: ${d.pendingAction} | OFF-Proben: ${d.offSafeSamples}/${d.offSamplesRequired} | Naechste Aktion: ${d.nextShellyAction} | Retry: ${d.actionAttempts} | Shelly-Entscheidung: ${d.shellyDecision} | Soll-Zustand Shelly: ${d.desiredOutput?'EIN':'AUS'} | Grund: ${d.reason} | Statusantwort: ${Math.round(performance.now()-start)} ms`;
  const ul=el('events');ul.replaceChildren();for(const e of d.events){const li=document.createElement('li');li.textContent=e;ul.appendChild(li)}
-}catch(e){el('carAge').textContent='Keine Verbindung zur Basis: '+e.message;}finally{statusInFlight=false;}}
+ setLive(true,'Live · Stand '+new Date().toLocaleTimeString('de-DE'));
+}catch(e){el('carAge').textContent='Keine Verbindung zur Basis: '+e.message;setLive(false,'Keine Antwort von der Basis ('+e.message+') – neuer Versuch läuft');}finally{statusInFlight=false;}}
 async function updateTrips(){if(tripsInFlight)return;tripsInFlight=true;try{
- const response=await fetch('/api/trips',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);
- const d=await response.json();const tripUl=el('tripEvents');tripUl.replaceChildren();
+ const d=await req('/api/trips',{},10000);const tripUl=el('tripEvents');tripUl.replaceChildren();
  if(d.tripEvents.length===0){const li=document.createElement('li');li.className='muted';li.textContent='Noch kein Wechsel zwischen Zuhause und Abwesend erfasst.';tripUl.appendChild(li)}
  for(const e of d.tripEvents){const li=document.createElement('li');li.textContent=e;tripUl.appendChild(li)}
 }catch(e){console.warn('Fahrzeugverlauf:',e.message)}finally{tripsInFlight=false;}}
 async function updateBoots(){if(bootsInFlight)return;bootsInFlight=true;try{
- const r=await fetch('/api/boots',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);
- const d=await r.json(), ul=el('bootEvents');ul.replaceChildren();
+ const d=await req('/api/boots',{},10000), ul=el('bootEvents');ul.replaceChildren();
  if(d.bootEvents.length===0){const li=document.createElement('li');li.textContent='Noch kein Neustart erfasst.';ul.appendChild(li)}
  for(const e of d.bootEvents){const li=document.createElement('li');li.textContent=e;ul.appendChild(li)}
 }catch(e){console.warn('Systemstarts:',e.message)}finally{bootsInFlight=false;}}
@@ -942,9 +1007,7 @@ async function saveShellyIp(ev){
  el('shellySave').disabled=true;
  try{
   const body='ip='+encodeURIComponent(newIp);
-  const response=await fetch('/api/shelly/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
-  if(!response.ok)throw Error(await response.text());
-  const result=await response.json();
+  const result=await req('/api/shelly/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body},12000);
   el('shellyIp').value=result.ip;
   note.textContent=result.changed?'Gespeichert. Shelly Control AUS; bitte Shelly-Verbindung pruefen.':'IP unveraendert, Einstellungen bereits gespeichert.';
   await update();
@@ -954,9 +1017,7 @@ async function saveShellyIp(ev){
 }
 async function testShelly(){
  const note=el('shellyTestNote');note.textContent='Verbindung wird einmalig getestet…';
- try {const r=await fetch('/api/shelly/test',{method:'POST'});
-  if(!r.ok) throw Error(await r.text());
-  const d=await r.json();note.textContent=d.ok?'Shelly erreichbar (Status gelesen)':'Shelly nicht erreichbar';
+ try {const d=await req('/api/shelly/test',{method:'POST'},12000);note.textContent=d.ok?'Shelly erreichbar (Status gelesen)':'Shelly nicht erreichbar';
   await update();
  }catch(e){note.textContent='Test fehlgeschlagen: '+e.message;}
 }
@@ -964,16 +1025,14 @@ async function recheckAbsent(){
  if(!current){alert('Zuerst Shelly Control aktivieren.');return;}
  if(!confirm('Abwesenheit neu bewerten? Nach Freigabe werden 6 Messwerte mit jeweils 5 Sekunden Abstand benoetigt, bevor bei nachgewiesen geringem Verbrauch AUS geschaltet wird.'))return;
  const note=el('shellyTestNote');
- try{const r=await fetch('/api/shelly/recheck',{method:'POST'});
-  if(!r.ok)throw Error(await r.text());note.textContent='Einmalige Abschaltpruefung angefordert';await update();
+ try{await req('/api/shelly/recheck',{method:'POST'},12000,'text');note.textContent='Einmalige Abschaltpruefung angefordert';await update();
  }catch(e){note.textContent='Pruefung nicht moeglich: '+e.message;}
 }
 async function clearShellyIp(){
  if(!confirm('Shelly-IP wirklich loeschen? Shelly Control wird deaktiviert und kein Relais mehr geschaltet.'))return;
  const note=el('shellySaveNote');
  try{
-  const response=await fetch('/api/shelly/clear',{method:'POST'});
-  if(!response.ok)throw Error(await response.text());
+  await req('/api/shelly/clear',{method:'POST'},12000,'text');
   el('shellyIp').value='';note.textContent='Shelly-IP geloescht. Control ist AUS.';
   await update();
  }catch(e){note.textContent='Loeschen fehlgeschlagen: '+e.message;}
@@ -981,18 +1040,33 @@ async function clearShellyIp(){
 async function rebootForOta(){
  if(!confirm('Basis neu starten? Ein laufender OTA-Upload oder Web-Zugriff wird unterbrochen. Der Shelly bleibt in seiner aktuellen Stellung.'))return;
  try{
-  const response=await fetch('/api/reboot',{method:'POST'});
-  if(!response.ok)throw Error(await response.text());
+  await req('/api/reboot',{method:'POST'},12000,'text');
   alert('Basis startet neu. OTA ist in den ersten 5 Minuten nach dem Start verfuegbar (sofern WLAN verbunden).');
  }catch(e){alert('Neustart: '+e.message);}
 }
 async function toggleControl(){const requested=!current;
  if(requested&&!confirm('ECHTES Shelly-Schalten aktivieren? Vorher nur Testmodus.'))return;
  if(!requested&&!confirm('Automatische Shelly-Steuerung deaktivieren? Relais bleibt in seiner aktuellen Stellung.'))return;
- try{const response=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'enable='+(requested?'1':'0')});
- if(!response.ok)throw Error(await response.text());await update();}catch(e){alert('Umschalten fehlgeschlagen: '+e.message)}
+ try{await req('/api/control',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'enable='+(requested?'1':'0')},12000,'text');
+ await update();}catch(e){alert('Umschalten fehlgeschlagen: '+e.message)}
 }
-update();updateTrips();updateBoots();setInterval(update,4000);setInterval(updateTrips,30000);setInterval(updateBoots,30000);
+// v2.12: Anfragen nacheinander statt parallel (der ESP32-Webserver bedient nur
+// eine Verbindung gleichzeitig) und keine Abfragen, solange der Tab verborgen ist.
+async function tick(){
+ clearTimeout(pollTimer);
+ if(ticking||document.hidden)return;
+ ticking=true;
+ try{
+  await update();
+  if(Date.now()-lastSlowPoll>=30000){lastSlowPoll=Date.now();await updateTrips();await updateBoots();}
+ }finally{
+  ticking=false;
+  clearTimeout(pollTimer);
+  if(!document.hidden)pollTimer=setTimeout(tick,4000);
+ }
+}
+document.addEventListener('visibilitychange',()=>{if(document.hidden)clearTimeout(pollTimer);else tick();});
+tick();
 </script></body></html>
 )HTML";
 
@@ -1051,6 +1125,10 @@ void handleStatus() {
   json["bootCount"] = bootCount;
   json["resetReason"] = resetReasonName();
   json["freeHeap"] = ESP.getFreeHeap();
+  // v2.12: Fragmentierung/Leck erkennbar machen (Block << freier Heap = Fragmentierung).
+  json["maxAllocHeap"] = ESP.getMaxAllocHeap();
+  json["minFreeHeap"] = ESP.getMinFreeHeap();
+  json["wifiReason"] = wifiReasonText();
   json["uptimeSec"] = (uint32_t)((millis()-bootMs)/1000);
   json["reconnectCount"] = wifiReconnectCount;
   json["disconnectCount"] = wifiDisconnectCount;
@@ -1107,6 +1185,7 @@ void handleStatus() {
     entries.add(logLines[idx]);
   }
   String body;
+  body.reserve(measureJson(json) + 1);  // eine Allokation statt schrittweisem Wachsen
   serializeJson(json, body);
   web.sendHeader("Cache-Control", "no-store");
   web.send(200, "application/json; charset=utf-8", body);
@@ -1122,6 +1201,7 @@ void handleTrips() {
     trips.add(tripLines[idx]);
   }
   String body;
+  body.reserve(measureJson(json) + 1);
   serializeJson(json, body);
   web.sendHeader("Cache-Control", "no-store");
   web.send(200, "application/json; charset=utf-8", body);
@@ -1135,6 +1215,7 @@ void handleBoots() {
     a.add(bootLines[idx]);
   }
   String body;
+  body.reserve(measureJson(json) + 1);
   serializeJson(json,body);
   web.sendHeader("Cache-Control","no-store");
   web.send(200,"application/json; charset=utf-8",body);
@@ -1326,17 +1407,20 @@ void setup() {
   loadShellyConfig();
   loadMotionSensitivity();
   loadOtaPassword();
-  Serial.printf("\nMX-30 BASIS v2.11.1 | WLAN: %s | Shelly Control: %s\n",
+  Serial.printf("\nMX-30 BASIS v2.12.0 | WLAN: %s | Shelly Control: %s\n",
        wlanSsid.isEmpty()?"noch nicht eingerichtet":wlanSsid.c_str(),controlEnabled?"AKTIV":"AUS (Test)");
-  setenv("TZ","CET-1CEST,M3.5.0,M10.5.0/3",1);tzset();
-  configTime(0,0,"pool.ntp.org");
+  // v2.12: configTime(0,0,...) setzt intern TZ="UTC0DST0" und hat die vorher
+  // gesetzte deutsche Zeitzone ueberschrieben -> alle Zeitstempel waren UTC.
+  configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org");
   WiFi.setHostname("mx30-basis");
+  WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.mode(WIFI_STA);
   web.on("/",HTTP_GET,[](){web.send_P(200,"text/html; charset=utf-8",DASHBOARD);});
   web.on("/api/health",HTTP_GET,[](){
     web.sendHeader("Cache-Control", "no-store");
     web.send(200,"text/plain; charset=utf-8",String("OK | uptime=")+
       String((millis()-bootMs)/1000)+" s | heap="+String(ESP.getFreeHeap())+
+      " | maxblock="+String(ESP.getMaxAllocHeap())+" | minheap="+String(ESP.getMinFreeHeap())+
       " | wifi="+String(WiFi.status()==WL_CONNECTED?"online":"offline")+
       " | reset="+resetReasonName());
   });
@@ -1365,9 +1449,11 @@ void loop() {
   // Boot-Eintrag nach Netzzeit-Synchronisierung dauerhaft mit Datum versehen.
   completeBootTimestamp();
   web.handleClient();
-  serviceOta();
   if(restartPending && (int32_t)(millis()-restartAt)>=0)ESP.restart();
+  // v2.12: erst WLAN/mDNS abgleichen, dann OTA, damit der OTA-Dienst nicht
+  // gleich wieder durch den mDNS-Neustart nach dem Verbinden verloren geht.
   ensureWifi();
+  serviceOta();
   receiveUdp();
   // Permanente UDP-Annahme; Anwesenheits-Timeout nur alle 10 Sekunden bewerten.
   if (!presenceCheckMs || (uint32_t)(millis() - presenceCheckMs) >= BASE_PRESENCE_CHECK_MS) {
